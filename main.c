@@ -60,4 +60,9 @@ int main(void)
         BEEP_Play();     /* 响一遍“两长一短” */
         Delay_ms(1500);  /* 每遍之间停 1.5s；只想响一遍就把上一行移出 while */
     }
+
+
+
+
+
 }
