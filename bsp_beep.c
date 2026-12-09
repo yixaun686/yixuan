@@ -12,7 +12,4 @@ void BEEP_Init(void)
 
     /* 3. 默认关断，蜂鸣器不响 */
     BEEP_OFF();
-
-
-    
 }
