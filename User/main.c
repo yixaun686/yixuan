@@ -12,10 +12,13 @@
  * 功能：
  *   KEY1 按一下亮灯（红→绿→蓝 三色轮换，每 800ms 换色），再按一下灭灯
  *   KEY2 按一下响（短短长 循环），再按一下停止；停响后灯照常亮，互不影响
+ *
+ * 串口：USART1 115200 8N1，PA9(TX)/PA10(RX)，收到即回显，printf 可用
  */
 #include "stm32f10x.h"
 #include "bsp_beep.h"
 #include "bsp_led.h"
+#include "bsp_usart.h"
 
 #define KEY1_DOWN()   ((GPIOA->IDR & GPIO_Pin_0)  != 0)   /* 按下为高 */
 #define KEY2_DOWN()   ((GPIOC->IDR & GPIO_Pin_13) != 0)   /* 按下为高 */
@@ -122,15 +125,25 @@ static void Key_Scan(void)
 
 int main(void)
 {
+    uint8_t ch;
+
     SysTick_Init();
     LED_Init();
     BEEP_Init();
     Key_Init();
+    USART_Config();
+    USART_SendString("\r\nUSART1 ready: 115200 8N1\r\n");
 
     while (1)
     {
         Millis();
         Key_Scan();
+
+        /* 串口收到什么就回什么 */
+        if (USART_GetByte(&ch))
+        {
+            USART_SendByte(ch);
+        }
 
         if (s_led_on && ((s_ms - s_led_time) >= 800))
         {

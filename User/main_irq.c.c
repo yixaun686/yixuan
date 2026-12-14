@@ -20,10 +20,13 @@
  *   KEY2 按一下响（短短长 循环），再按一下停止；停响后灯照常亮，互不影响
  *
  * 注意：本文件和 main.c 都有 main()，工程里同一时刻只能编译其中一个
+ *
+ * 串口：USART1 115200 8N1，PA9(TX)/PA10(RX)，收到即回显，printf 可用
  */
 #include "stm32f10x.h"
 #include "bsp_beep.h"
 #include "bsp_led.h"
+#include "bsp_usart.h"
 
 #define KEY_DEBOUNCE_MS  100U   /* 按键消抖时间窗 */
 
@@ -193,13 +196,23 @@ void EXTI15_10_IRQHandler(void)
 
 int main(void)
 {
+    uint8_t ch;
+
     SysTick_Init();      /* 1ms 时基，s_ms 全部由 SysTick 中断累加 */
     LED_Init();
     BEEP_Init();
     Key_EXTI_Init();     /* 按键走外部中断，主循环不再扫描 */
+    USART_Config();
+    USART_SendString("\r\nUSART1 ready: 115200 8N1\r\n");
 
     while (1)
     {
+        /* 串口收到什么就回什么 */
+        if (USART_GetByte(&ch))
+        {
+            USART_SendByte(ch);
+        }
+
         /* 亮灯状态下每 800ms 换一种颜色 */
         if (s_led_on && ((s_ms - s_led_time) >= 800U))
         {
