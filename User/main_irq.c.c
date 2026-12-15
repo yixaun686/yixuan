@@ -1,253 +1,183 @@
 /*
- * 野火指南者（STM32F103VET6）三色灯 + 蜂鸣器 按键控制（中断版）
- * 全部按原理图接法：
+ * 野火指南者（STM32F103VET6）—— SysTick 精准计时 + 串口指令控制
+ * ----------------------------------------------------------------------------
+ * 硬件接法（按原理图）：
  *   三色灯 D3 共阳极接 3V3，阴极经限流电阻接 MCU —— 低电平点亮
- *     R -> PB5（470R R26）
- *     G -> PB0（330R R24）
- *     B -> PB1（100R R14）
+ *     R -> PB5    G -> PB0    B -> PB1
  *   蜂鸣器 BEEP1：PA8 经 R19 1K 驱动 Q4(S8050)，高电平响
- *   KEY1：PA0，R4 4.7K 下拉，按下接 3V3 —— 按下为高电平
- *   KEY2：PC13，R5 4.7K 下拉，按下接 3V3 —— 按下为高电平
+ *   串口 USART1：PA9(TX) / PA10(RX)，115200 8N1（板载 CH340）
  *
- * 本版用两个中断，主循环不再轮询按键、不再读 SysTick 的 COUNTFLAG：
- *   SysTick 中断：1ms 进一次 SysTick_Handler，里面只做 s_ms++
- *   EXTI0 中断：PA0（KEY1）上升沿 -> 翻转亮灯/灭灯
- *   EXTI15_10 中断：PC13（KEY2）上升沿 -> 翻转响/停响
- *   两个按键中断里都用 100ms 时间窗做软件消抖（抖动会在极短时间内反复触发上升沿）
+ * 功能一：SysTick 精准控制红绿灯
+ *   SysTick 配成 1ms 中断（72MHz / 1000 - 1 = 71999），时基就是"硬"的：
+ *   红灯亮 2000ms  ->  绿灯亮 500ms / 灭 500ms 闪 3 次  ->  回到红灯，循环
+ *   注意：亮灭时刻由 SysTick 中断里的状态机直接翻转引脚，
+ *         主循环里不管做什么（等串口、发字符串）都不会让闪灯变慢或抖动。
  *
- * 功能：
- *   KEY1 按一下亮灯（红→绿→蓝 三色轮换，每 800ms 换色），再按一下灭灯
- *   KEY2 按一下响（短短长 循环），再按一下停止；停响后灯照常亮，互不影响
+ * 功能二：串口发字符控制（不带换行也能识别，回车换行自动忽略）
+ *   '1'  亮灯：红绿灯循环开始（从红灯重新计）
+ *   '2'  闭灯：灯全灭，循环停止
+ *   '3'  蜂鸣器响
+ *   '4'  蜂鸣器不响
  *
- * 注意：本文件和 main.c 都有 main()，工程里同一时刻只能编译其中一个
- *
- * 串口：USART1 115200 8N1，PA9(TX)/PA10(RX)，收到即回显，printf 可用
+ * 想改节奏只改下面三个宏，单位都是 ms
+ * ----------------------------------------------------------------------------
  */
 #include "stm32f10x.h"
 #include "bsp_beep.h"
 #include "bsp_led.h"
 #include "bsp_usart.h"
 
-#define KEY_DEBOUNCE_MS  100U   /* 按键消抖时间窗 */
+#define RED_ON_MS            2000U   /* 红灯常亮时间 */
+#define GREEN_TOGGLE_MS       500U   /* 绿灯亮/灭各持续 500ms */
+#define GREEN_BLINK_TIMES       3U   /* 绿灯闪几下 */
 
-static const uint8_t s_colors[3] = { LED_COLOR_RED, LED_COLOR_GREEN, LED_COLOR_BLUE };
+static volatile uint32_t s_ms;            /* 毫秒计数，只在 SysTick 中断里累加 */
 
-static volatile uint32_t s_ms;      /* 毫秒计数：只在 SysTick 中断里累加 */
-
-/* 下面这些既在中断里改、又在主循环里用，必须加 volatile，否则编译器可能优化成读缓存 */
-static volatile uint8_t  s_led_on;
-static volatile uint8_t  s_led_idx;
-static volatile uint32_t s_led_time;
-
-static volatile uint8_t  s_beep_on;
-static volatile uint8_t  s_beep_step;
-static volatile uint8_t  s_beep_phase;
-static volatile uint32_t s_beep_time;
-
-static uint32_t s_k1_time;          /* 按键消抖用，只在中断里访问 */
-static uint32_t s_k2_time;
-
-static const uint16_t s_beep_on_ms[3]  = { 150, 150, 500 };
-static const uint16_t s_beep_off_ms[3] = { 150, 150, 800 };
+static volatile uint8_t  s_led_run;       /* 1：红绿灯循环运行中；0：灭灯 */
+static uint8_t           s_led_stage;     /* 0 红灯亮 / 1 绿灯亮 / 2 绿灯灭 */
+static uint32_t          s_led_elapsed;   /* 当前阶段已经过了多少 ms */
+static uint8_t           s_green_cnt;     /* 绿灯已经亮了几次 */
 
 /*
- * SysTick 初始化：内核时钟（HCLK = 72MHz）作时钟源，每 1ms 溢出一次并申请中断
+ * SysTick 初始化：内核时钟 HCLK = 72MHz，每 1ms 中断一次
  */
 static void SysTick_Init(void)
 {
-    SysTick->LOAD = SystemCoreClock / 1000U - 1;
-    SysTick->VAL  = 0;
-    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |    /* HCLK 作为计数时钟 */
-                    SysTick_CTRL_TICKINT_Msk   |    /* 计数到 0 时产生中断 */
-                    SysTick_CTRL_ENABLE_Msk;
+    SysTick->LOAD = SystemCoreClock / 1000U - 1U;   /* 72 000 000 / 1000 - 1 = 71999 */
+    SysTick->VAL  = 0U;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |    /* 时钟源 = HCLK，不 8 分频 */
+                    SysTick_CTRL_TICKINT_Msk   |    /* 计到 0 产生中断 */
+                    SysTick_CTRL_ENABLE_Msk;        /* 启动计数 */
+}
+
+/*
+ * 红绿灯状态机：每 1ms 被 SysTick 中断调用一次
+ * 全部用"已经过去多少 ms"做判断，所以周期严格等于宏定义的值
+ */
+static void Led_Tick_1ms(void)
+{
+    s_led_elapsed++;
+
+    switch (s_led_stage)
+    {
+    case 0:                                  /* 阶段 0：红灯常亮 */
+        if (s_led_elapsed >= RED_ON_MS)
+        {
+            s_led_elapsed = 0U;
+            s_green_cnt   = 0U;
+            s_led_stage   = 1U;
+            LED_SetColor(LED_COLOR_GREEN);
+        }
+        break;
+
+    case 1:                                  /* 阶段 1：绿灯亮着 */
+        if (s_led_elapsed >= GREEN_TOGGLE_MS)
+        {
+            s_led_elapsed = 0U;
+            s_led_stage   = 2U;
+            LED_SetColor(LED_COLOR_NONE);
+        }
+        break;
+
+    default:                                 /* 阶段 2：绿灯灭着 */
+        if (s_led_elapsed >= GREEN_TOGGLE_MS)
+        {
+            s_led_elapsed = 0U;
+            s_green_cnt++;
+
+            if (s_green_cnt >= GREEN_BLINK_TIMES)   /* 闪够次数，回红灯 */
+            {
+                s_led_stage = 0U;
+                LED_SetColor(LED_COLOR_RED);
+            }
+            else                                    /* 继续闪绿灯 */
+            {
+                s_led_stage = 1U;
+                LED_SetColor(LED_COLOR_GREEN);
+            }
+        }
+        break;
+    }
 }
 
 /*
  * SysTick 中断服务函数，1ms 进一次
- * 注意：本工程没有把 stm32f10x_it.c 加进编译，所以中断服务函数直接写在这里
- *       （如果以后把 stm32f10x_it.c 加进工程，要把它里面那个空的 SysTick_Handler 删掉）
+ * 本工程没有把 stm32f10x_it.c 加进编译，所以中断函数直接写在这里
  */
 void SysTick_Handler(void)
 {
     s_ms++;
-}
 
-/*
- * 按键外部中断初始化
- *   PA0  -> EXTI0，上升沿（按下瞬间）触发
- *   PC13 -> EXTI13，上升沿（按下瞬间）触发，共用 EXTI15_10 这一个中断向量
- * 说明：工程里没编译 stm32f10x_exti.c，所以 EXTI 用寄存器直配，NVIC 仍用库函数
- */
-static void Key_EXTI_Init(void)
-{
-    GPIO_InitTypeDef GPIO_InitStructure;
-    NVIC_InitTypeDef NVIC_InitStructure;
-
-    /* AFIO 时钟必须开：EXTI 线要靠 AFIO 选到具体端口 */
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOC | RCC_APB2Periph_AFIO, ENABLE);
-
-    /* 1. 引脚配成下拉输入（板上已有 4.7K 下拉，这里再开内部下拉做冗余） */
-    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_0;
-    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPD;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(GPIOA, &GPIO_InitStructure);
-
-    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_13;
-    GPIO_Init(GPIOC, &GPIO_InitStructure);
-
-    /* 2. 端口映射（EXTICR1 的 bit3:0 选 line0，EXTICR4 的 bit7:4 选 line13） */
-    AFIO->EXTICR[0] = (AFIO->EXTICR[0] & ~0x0000000FU) | 0x00000000U;   /* 0000 = 端口 A */
-    AFIO->EXTICR[3] = (AFIO->EXTICR[3] & ~0x000000F0U) | 0x00000020U;   /* 0010 = 端口 C */
-
-    /* 3. 只开上升沿触发：按下瞬间进一次中断，按住不放不会重复进 */
-    EXTI->IMR  |= (1U << 0) | (1U << 13);                 /* 打开中断屏蔽 */
-    EXTI->RTSR |= (1U << 0) | (1U << 13);                 /* 允许上升沿 */
-    EXTI->FTSR &= ~((1U << 0) | (1U << 13));              /* 关闭下降沿 */
-    EXTI->PR    = (1U << 0) | (1U << 13);                 /* 写 1 清零，先擦掉残留的挂起标志 */
-
-    /* 4. NVIC：优先级分组 2，两个中断抢占优先级都是 1 */
-    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
-
-    NVIC_InitStructure.NVIC_IRQChannel                   = EXTI0_IRQn;
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
-    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 1;
-    NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
-    NVIC_Init(&NVIC_InitStructure);
-
-    NVIC_InitStructure.NVIC_IRQChannel                   = EXTI15_10_IRQn;
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
-    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 2;
-    NVIC_Init(&NVIC_InitStructure);
-}
-
-/* KEY1 按下的动作：翻转亮灯/灭灯 */
-static void Key1_OnPress(void)
-{
-    s_led_on = (uint8_t)!s_led_on;
-
-    if (s_led_on)
+    if (s_led_run)
     {
-        s_led_idx  = 0;
-        s_led_time = s_ms;
-        LED_SetColor(s_colors[s_led_idx]);
-    }
-    else
-    {
-        LED_SetColor(LED_COLOR_NONE);
+        Led_Tick_1ms();
     }
 }
 
-/* KEY2 按下的动作：翻转响/停响 */
-static void Key2_OnPress(void)
+/* 串口收到 '1'：亮灯，从红灯开始重新计时 */
+static void Cmd_LedOn(void)
 {
-    s_beep_on = (uint8_t)!s_beep_on;
-
-    if (s_beep_on)
-    {
-        s_beep_step  = 0;
-        s_beep_phase = 0;
-        s_beep_time  = s_ms;
-        BEEP_ON();
-    }
-    else
-    {
-        BEEP_OFF();
-    }
+    s_led_run = 0U;              /* 先关掉，改状态时不会被中断打断 */
+    s_led_stage   = 0U;
+    s_led_elapsed = 0U;
+    s_green_cnt   = 0U;
+    LED_SetColor(LED_COLOR_RED);
+    s_led_run = 1U;
 }
 
-/*
- * KEY1（PA0）外部中断服务函数
- * 进中断后第一件事：清挂起标志，否则退出后会被同一个标志反复触发
- */
-void EXTI0_IRQHandler(void)
+/* 串口收到 '2'：闭灯 */
+static void Cmd_LedOff(void)
 {
-    uint32_t pending = EXTI->PR & (1U << 0);      /* 先取出来，省得反复读 volatile 寄存器 */
-
-    if (pending != 0U)
-    {
-        EXTI->PR = (1U << 0);                     /* 写 1 清除挂起位 */
-
-        if ((s_ms - s_k1_time) >= KEY_DEBOUNCE_MS)
-        {
-            s_k1_time = s_ms;
-            Key1_OnPress();
-        }
-    }
-}
-
-/*
- * KEY2（PC13）外部中断服务函数，和 EXTI10~15 共用一个向量
- */
-void EXTI15_10_IRQHandler(void)
-{
-    uint32_t pending = EXTI->PR & (1U << 13);
-
-    if (pending != 0U)
-    {
-        EXTI->PR = (1U << 13);
-
-        if ((s_ms - s_k2_time) >= KEY_DEBOUNCE_MS)
-        {
-            s_k2_time = s_ms;
-            Key2_OnPress();
-        }
-    }
+    s_led_run = 0U;
+    LED_SetColor(LED_COLOR_NONE);
 }
 
 int main(void)
 {
     uint8_t ch;
 
-    SysTick_Init();      /* 1ms 时基，s_ms 全部由 SysTick 中断累加 */
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
+    NVIC_SetPriority(SysTick_IRQn, 3U);      /* 低于串口中断(1)，避免互相打断 */
+
+    SysTick_Init();                          /* 1ms 时基，先起表 */
     LED_Init();
     BEEP_Init();
-    Key_EXTI_Init();     /* 按键走外部中断，主循环不再扫描 */
     USART_Config();
-    USART_SendString("\r\nUSART1 ready: 115200 8N1\r\n");
+
+    USART_SendString("\r\nSTM32 ready. SysTick = 1ms\r\n");
+    USART_SendString("1:LED ON   2:LED OFF   3:BEEP ON   4:BEEP OFF\r\n");
+
+    Cmd_LedOn();                             /* 上电先跑起来，方便直接看效果 */
 
     while (1)
     {
-        /* 串口收到什么就回什么 */
-        if (USART_GetByte(&ch))
+        if (USART_GetByte(&ch))              /* 环形缓冲里有新字节 */
         {
-            USART_SendByte(ch);
-        }
-
-        /* 亮灯状态下每 800ms 换一种颜色 */
-        if (s_led_on && ((s_ms - s_led_time) >= 800U))
-        {
-            s_led_time = s_ms;
-            s_led_idx  = (uint8_t)((s_led_idx + 1U) % 3U);
-            LED_SetColor(s_colors[s_led_idx]);
-        }
-
-        /* 蜂鸣器按"短短长"的节奏响，全部靠 s_ms 计时，不占用中断 */
-        if (s_beep_on)
-        {
-            if (s_beep_phase == 0)
+            switch (ch)
             {
-                if ((s_ms - s_beep_time) >= s_beep_on_ms[s_beep_step])
-                {
-                    BEEP_OFF();
-                    s_beep_phase = 1;
-                    s_beep_time  = s_ms;
-                }
-            }
-            else
-            {
-                if ((s_ms - s_beep_time) >= s_beep_off_ms[s_beep_step])
-                {
-                    BEEP_ON();
-                    s_beep_phase = 0;
-                    s_beep_step  = (uint8_t)((s_beep_step + 1U) % 3U);
-                    s_beep_time  = s_ms;
-                }
+            case '1':
+                Cmd_LedOn();
+                USART_SendString("CMD1: LED ON  (red 2s -> green blink x3)\r\n");
+                break;
+
+            case '2':
+                Cmd_LedOff();
+                USART_SendString("CMD2: LED OFF\r\n");
+                break;
+
+            case '3':
+                BEEP_ON();
+                USART_SendString("CMD3: BEEP ON\r\n");
+                break;
+
+            case '4':
+                BEEP_OFF();
+                USART_SendString("CMD4: BEEP OFF\r\n");
+                break;
+
+            default:                         /* 回车、换行、空格等一律忽略 */
+                break;
             }
         }
     }
 }
-
-
-
-
-
