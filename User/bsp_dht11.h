@@ -25,4 +25,9 @@ typedef struct
 void DHT11_Init(void);
 uint8_t DHT11_Read(DHT11_Data_TypeDef *data);
 
+/* 分步读取接口（给 FreeRTOS 时间片任务用）：
+ * DHT11_Start 拉低总线发开始信号，间隔 >=18ms 后再调用 DHT11_ReadAfterStart 完成读取 */
+void DHT11_Start(void);
+uint8_t DHT11_ReadAfterStart(DHT11_Data_TypeDef *data);
+
 #endif /* __BSP_DHT11_H */

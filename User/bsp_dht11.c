@@ -123,19 +123,23 @@ void DHT11_Init(void)
 }
 
 /*
- * 读一次温湿度
- * 返回 DHT11_OK 成功，DHT11_ERROR 无响应 / 时序错误 / 校验失败
- * 两次读取间隔建议不小于 1s，这里由调用者控制
+ * 主机发送起始信号：拉低总线，由调用者在 >=18ms 后再调用 DHT11_ReadAfterStart
  */
-uint8_t DHT11_Read(DHT11_Data_TypeDef *data)
+void DHT11_Start(void)
+{
+    DHT11_ModeOut();
+    DHT11_OUT_LOW();
+}
+
+/*
+ * 在 DHT11_Start 之后调用：释放总线并读完一帧
+ * 返回 DHT11_OK 成功，DHT11_ERROR 无响应 / 时序错误 / 校验失败
+ */
+uint8_t DHT11_ReadAfterStart(DHT11_Data_TypeDef *data)
 {
     uint8_t buf[5];
     uint8_t i;
 
-    /* 主机发送起始信号：拉低至少 18ms，再拉高 20~40us 后释放 */
-    DHT11_ModeOut();
-    DHT11_OUT_LOW();
-    DHT11_DelayMs(20);
     DHT11_OUT_HIGH();
     DHT11_DelayUs(30);
     DHT11_ModeIn();
@@ -184,4 +188,15 @@ fail:
     DHT11_ModeOut();
     DHT11_OUT_HIGH();
     return DHT11_ERROR;
+}
+
+/*
+ * 读一次温湿度（阻塞版，开始信号低电平保持 20ms）
+ * 两次读取间隔建议不小于 1s，这里由调用者控制
+ */
+uint8_t DHT11_Read(DHT11_Data_TypeDef *data)
+{
+    DHT11_Start();
+    DHT11_DelayMs(20);
+    return DHT11_ReadAfterStart(data);
 }
