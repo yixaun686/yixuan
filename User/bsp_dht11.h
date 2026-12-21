@@ -4,8 +4,9 @@
 #include "stm32f10x.h"
 
 /*
- * 野火指南者（STM32F103VET6）DHT11 温湿度传感器
- * DATA 接 PE6，VCC 接 3.3V/5V，GND 接 GND（DATA 需上拉，模块一般自带）
+ * DHT11 温湿度传感器（单总线）
+ * 野火指南者板载“DHT11/DS18B20”接口：DATA 接 PE6（模块自带 4.7k 上拉）
+ * 若把模块用杜邦线插到了别排针上，可用 DHT11_SetPin() 切换数据引脚（PB6 / PC4 / PC13 等）。
  */
 #define DHT11_GPIO_CLK      RCC_APB2Periph_GPIOE
 #define DHT11_GPIO_PORT     GPIOE
@@ -22,11 +23,16 @@ typedef struct
     uint8_t temp_dec;       /* 温度小数部分 */
 } DHT11_Data_TypeDef;
 
+/* 初始化默认引脚 PE6（延时基准需先调用 Timebase_Init） */
 void DHT11_Init(void);
+
+/* 运行时切换数据引脚（自动开对应 GPIO 时钟并置空闲高电平） */
+void DHT11_SetPin(GPIO_TypeDef *port, uint16_t pin);
+
+/* 读一次温湿度：阻塞约 25ms，两次读取间隔建议不小于 1s */
 uint8_t DHT11_Read(DHT11_Data_TypeDef *data);
 
-/* 分步读取接口（给 FreeRTOS 时间片任务用）：
- * DHT11_Start 拉低总线发开始信号，间隔 >=18ms 后再调用 DHT11_ReadAfterStart 完成读取 */
+/* 分步读取接口：DHT11_Start 拉低总线，>=18ms 后调用 DHT11_ReadAfterStart */
 void DHT11_Start(void);
 uint8_t DHT11_ReadAfterStart(DHT11_Data_TypeDef *data);
 
