@@ -187,9 +187,9 @@ static void ILI9341_REG_Config(void)
     ILI9341_WriteCmd(0xC7);
     ILI9341_WriteData(0x86);
 
-    /* 存储访问控制：MX + BGR，竖屏 240x320 */
+    /* 存储访问控制：320x240 横屏（MV=0/MX 路径实测为 320 宽 x 240 高），RGB 顺序 */
     ILI9341_WriteCmd(0x36);
-    ILI9341_WriteData(0x48);
+    ILI9341_WriteData(0x40);
 
     /* 垂直滚动起始地址 */
     ILI9341_WriteCmd(0x37);

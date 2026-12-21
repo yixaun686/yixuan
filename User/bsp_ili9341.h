@@ -17,8 +17,8 @@
  *   LCD_BL      : PD12 (背光，低电平点亮)
  */
 
-#define LCD_WIDTH   240U
-#define LCD_HEIGHT  320U
+#define LCD_WIDTH   320U
+#define LCD_HEIGHT  240U
 
 void ILI9341_Init(void);
 void ILI9341_BackLight(uint8_t on);
